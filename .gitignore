@@ -1,0 +1,8 @@
+node_modules/
+starter-kit/node_modules/
+.next/
+starter-kit/.next/
+*.log
+.DS_Store
+prisma/dev.db
+starter-kit/prisma/dev.db

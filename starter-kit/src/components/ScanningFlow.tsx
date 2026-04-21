@@ -17,6 +17,8 @@ type CaptureMeta = {
   step: number;
   qualityLevel: QualityLevel;
   guardrailMessage: string;
+  /** 0–1 best-effort heuristic: bright + contrast in mouth band (not true dental vision). */
+  teethVisibleScore?: number;
   capturedAt: string;
 };
 
@@ -59,13 +61,18 @@ export default function ScanningFlow() {
   const [sendingMessage, setSendingMessage] = useState(false);
   const [captureStatus, setCaptureStatus] = useState<string | null>(null);
   const [mouthPoint, setMouthPoint] = useState<Point | null>(null);
-  const targetPoint = useMemo<Point>(() => ({ x: 50, y: 59 }), []);
+  // Heuristic mouth centroid in normalized % coords tends to sit *below* mid-frame;
+  // a target y that is too high (small %) causes endless “move up” even when the user
+  // is already aligned with the on-screen mouth guide.
+  const targetPoint = useMemo<Point>(() => ({ x: 50, y: 70 }), []);
   const [movementScore, setMovementScore] = useState(0);
+  const [teethVisibleScore, setTeethVisibleScore] = useState(0);
 
   const analysisCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const previousFrameRef = useRef<Uint8Array | null>(null);
   const previousPointRef = useRef<Point | null>(null);
   const lastMovementAtRef = useRef<number>(Date.now());
+  const teethVisibleScoreRef = useRef(0);
 
   const isScanComplete = currentStep >= VIEWS.length;
   const canCaptureNormally = qualityLevel === "good" && isStable;
@@ -168,7 +175,57 @@ export default function ScanningFlow() {
           x: (avgX / sampleWidth) * 100,
           y: (avgY / sampleHeight) * 100,
         };
+
+        // Teeth visibility (heuristic, browser-only): bright enamel + luma contrast in a band
+        // near the dark-region centroid. Not medical-grade; lighting dependent.
+        const cx = Math.round(avgX);
+        const yTeeth = Math.max(0, Math.min(sampleHeight - 1, Math.round(avgY) - 2));
+        const x0b = Math.max(0, cx - 12);
+        const x1b = Math.min(sampleWidth - 1, cx + 12);
+        const y0b = Math.max(0, yTeeth - 4);
+        const y1b = Math.min(sampleHeight - 1, yTeeth + 4);
+        let nB = 0;
+        let sumL = 0;
+        let sumL2 = 0;
+        let br = 0;
+        let vDark = 0;
+        for (let yb = y0b; yb <= y1b; yb += 1) {
+          for (let xb = x0b; xb <= x1b; xb += 1) {
+            const id = (yb * sampleWidth + xb) * 4;
+            const l = Math.round(
+              imageData[id] * 0.299 + imageData[id + 1] * 0.587 + imageData[id + 2] * 0.114
+            );
+            nB += 1;
+            sumL += l;
+            sumL2 += l * l;
+            if (l > 130) br += 1;
+            if (l < 88) vDark += 1;
+          }
+        }
+        if (nB > 0) {
+          const meanL = sumL / nB;
+          const stdev = Math.sqrt(Math.max(0, sumL2 / nB - meanL * meanL));
+          const brightRatio = br / nB;
+          const darkRatio = vDark / nB;
+          // Both specular (bright) and shadow (back of mouth) support “open, teeth visible”
+          const bimodalHint = Math.min(1, (brightRatio * darkRatio) * 5);
+          const score = Math.min(
+            1,
+            0.45 * brightRatio + 0.4 * Math.min(1, stdev / 48) + 0.15 * bimodalHint
+          );
+          teethVisibleScoreRef.current = score;
+        }
+      } else {
+        teethVisibleScoreRef.current = 0;
       }
+
+      // Normalized spread (0–1-ish): comparable across devices; raw pixel spread
+      // often false-triggers "too close" on shadows, beards, or diffuse mouth ROIs.
+      const spreadNorm = mouthWeightSum > 0 ? mouthSpread / sampleWidth : 0;
+      const mouthRoiPixels =
+        (sampleHeight - Math.floor(sampleHeight * 0.4)) *
+        (Math.floor(sampleWidth * 0.8) - Math.floor(sampleWidth * 0.2));
+      const mouthDensity = mouthWeightSum / Math.max(1, mouthRoiPixels);
 
       const previousFrame = previousFrameRef.current;
       let frameDiff = 0;
@@ -210,8 +267,15 @@ export default function ScanningFlow() {
         const dx = nextPoint.x - targetPoint.x;
         const dy = nextPoint.y - targetPoint.y;
         const distance = Math.sqrt(dx * dx + dy * dy);
-        const tooClose = mouthSpread > 13.5;
-        const tooFar = mouthSpread > 0 && mouthSpread < 7.8;
+        // Distance hints only when spread + density agree — avoids "move farther" when
+        // already far (large diffuse ROI inflates raw mouthSpread).
+        const tooClose =
+          spreadNorm > 0.26 && mouthDensity > 2.8 && mouthWeightSum > 9000;
+        const tooFar =
+          spreadNorm > 0 &&
+          spreadNorm < 0.07 &&
+          mouthDensity < 1.2 &&
+          mouthWeightSum > 3500;
 
         if (tooClose) {
           nextMessage = "Move slightly farther from the camera.";
@@ -220,11 +284,19 @@ export default function ScanningFlow() {
           nextMessage = "Move a little closer to the camera.";
           nextQuality = "poor";
         } else if (distance > 12) {
+          // Ignore small tracking jitter so we do not over-nag one axis (esp. vertical).
+          const effDx = Math.abs(dx) < 3.5 ? 0 : dx;
+          const effDy = Math.abs(dy) < 6.5 ? 0 : dy;
+          const absEffDx = Math.abs(effDx);
+          const absEffDy = Math.abs(effDy);
           const horizontal = dx > 0 ? "left" : "right";
           const vertical = dy > 0 ? "up" : "down";
-          if (Math.abs(dx) > Math.abs(dy) * 1.25) {
+          const bias = 1.45;
+          if (absEffDx < 0.1 && absEffDy < 0.1) {
+            nextMessage = "You are close — nudge a tiny bit or hold steady.";
+          } else if (absEffDx > absEffDy * bias) {
             nextMessage = `Move ${horizontal} to center your mouth.`;
-          } else if (Math.abs(dy) > Math.abs(dx) * 1.25) {
+          } else if (absEffDy > absEffDx * bias) {
             nextMessage = `Move ${vertical} to center your mouth.`;
           } else {
             nextMessage = `Move ${horizontal} and ${vertical} slightly.`;
@@ -240,13 +312,30 @@ export default function ScanningFlow() {
         }
       }
 
+      // Upper / lower arch steps: use best-effort teeth signal (heuristic, not a dental model).
+      const teethS = teethVisibleScoreRef.current;
+      if (isUserActive && nextPoint && currentStep >= 3) {
+        if (teethS < 0.2) {
+          nextQuality = "poor";
+          nextMessage = "Open wider so we can see your teeth in frame.";
+          nextStable = false;
+        } else if (teethS < 0.32) {
+          if (nextQuality === "good") {
+            nextQuality = "fair";
+            nextMessage = "A clearer view of your teeth will help this angle—open a bit more.";
+            nextStable = false;
+          }
+        }
+      }
+
+      setTeethVisibleScore(teethS);
       setQualityLevel(nextQuality);
       setIsStable(nextStable);
       setNextGuardrailMessage(nextMessage);
     }, 320);
 
     return () => window.clearInterval(interval);
-  }, [camReady, isScanComplete, targetPoint.x, targetPoint.y]);
+  }, [camReady, isScanComplete, currentStep, targetPoint.x, targetPoint.y]);
 
   useEffect(() => {
     const timeout = window.setTimeout(() => {
@@ -298,6 +387,7 @@ export default function ScanningFlow() {
           step: currentStep,
           qualityLevel,
           guardrailMessage,
+          teethVisibleScore: teethVisibleScoreRef.current,
           capturedAt: new Date().toISOString(),
         },
       ]);
@@ -412,7 +502,13 @@ export default function ScanningFlow() {
             <div className="absolute bottom-0 left-0 right-0 p-5 bg-gradient-to-t from-black via-black/85 to-transparent text-center">
               <p className="text-sm font-semibold">{VIEWS[currentStep].instruction}</p>
               <p className="text-xs text-zinc-300 mt-2">{guardrailMessage}</p>
-              <p className="text-[11px] text-zinc-400 mt-1">Tracking activity: {Math.round(movementScore * 100)}%</p>
+              <p className="text-[11px] text-zinc-400 mt-1">
+                Tracking: {Math.round(movementScore * 100)}% — Teeth signal (heuristic):{" "}
+                {Math.round(teethVisibleScore * 100)}%
+              </p>
+              <p className="text-[10px] text-zinc-500 mt-0.5">
+                Best-effort camera check, not a clinical tooth detector.
+              </p>
               {captureStatus && <p className="text-xs text-blue-300 mt-2">{captureStatus}</p>}
             </div>
           </>
@@ -424,11 +520,16 @@ export default function ScanningFlow() {
               <p className="text-zinc-400 mt-1 text-sm">Your images were saved and clinic notification was triggered.</p>
               <div className="mt-4 space-y-2 text-xs text-zinc-300">
                 {captureMeta.map((item, index) => (
-                  <div key={`${item.step}-${item.capturedAt}`} className="flex justify-between border-b border-zinc-800 pb-1">
+                  <div key={`${item.step}-${item.capturedAt}`} className="flex flex-wrap items-baseline justify-between gap-2 border-b border-zinc-800 pb-1">
                     <span>
                       {index + 1}. {VIEWS[item.step]?.label}
                     </span>
-                    <span className="uppercase">{item.qualityLevel}</span>
+                    <span className="text-zinc-500">
+                      {item.qualityLevel}
+                      {item.teethVisibleScore != null && (
+                        <span className="ml-1"> / teeth {Math.round(item.teethVisibleScore * 100)}%</span>
+                      )}
+                    </span>
                   </div>
                 ))}
               </div>
